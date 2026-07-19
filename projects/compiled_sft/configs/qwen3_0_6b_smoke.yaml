@@ -1,0 +1,70 @@
+model:
+  model_path: ../../../../models/Qwen3-0.6B
+  tokenizer_path: ../../../../models/Qwen3-0.6B
+  ops_implementation:
+    # PyTorch SDPA provides a memory-efficient 16K attention path without the
+    # external flash-attn package, which is not installed in oc_hf.
+    attn_implementation: sdpa
+    moe_implementation: eager
+    # Avoid materializing a [sequence, vocab] logits tensor for all 16K tokens.
+    cross_entropy_loss_implementation: chunk_loss
+    rms_norm_implementation: eager
+    swiglu_mlp_implementation: eager
+    rotary_pos_emb_implementation: eager
+    rotary_pos_emb_vision_implementation: eager
+    load_balancing_loss_implementation: eager
+    rms_norm_gated_implementation: eager
+    causal_conv1d_implementation: eager
+    chunk_gated_delta_rule_implementation: eager
+    dsa_indexer_backend: eager
+    dsa_attention_backend: eager
+
+data:
+  train_path: ../../../../datasets/Step-3.5-Flash-SFT/compiled/qwen3/general/shard-00000/data.bin
+  # Parsed as a built-in value, then replaced by tasks/train_compiled_sft.py.
+  data_type: plaintext
+  datasets_type: mapping
+  text_keys: tokens
+  max_seq_len: 16384
+  dataloader:
+    type: native
+    num_workers: 0
+    drop_last: true
+    pin_memory: true
+    use_background_prefetcher: false
+
+train:
+  dyn_bsz: false
+  global_batch_size: 8
+  micro_batch_size: 1
+  num_train_epochs: 1
+  max_steps: 2
+  init_device: meta
+  accelerator:
+    ulysses_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+    offload_config:
+      enable_activation: false
+  gradient_checkpointing:
+    enable: true
+  optimizer:
+    type: adamw
+    lr: 1.0e-5
+    lr_decay_style: constant
+    weight_decay: 0.0
+    max_grad_norm: 1.0
+  wandb:
+    enable: false
+  checkpoint:
+    output_dir: ../../../../ckpts/qwen3_0_6b_compiled_sft_smoke
+    manager: dcp
+    save_steps: 0
+    save_epochs: 0
+    hf_save_steps: 0
+    hf_save_epochs: 0
+    save_hf_weights: false
