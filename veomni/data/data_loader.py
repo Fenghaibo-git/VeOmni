@@ -222,6 +222,12 @@ def build_native_dataloader(
             rank=parallel_state.dp_rank,
             shuffle=shuffle,
             seed=seed,
+            # Keep the sampler's logical epoch length aligned with the
+            # DataLoader/trainer drop-last contract. Without this, the sampler
+            # pads to ceil(len(dataset) / dp_size), while train_steps is based
+            # on floor(len(dataset) / global_batch_size). The unconsumed padded
+            # tail then leaks into epoch-boundary checkpoint state.
+            drop_last=drop_last,
         )
 
     worker_init_fn = _build_worker_init_fn(worker_num_threads) if worker_num_threads is not None else None

@@ -90,6 +90,23 @@ def _load_veomni_local_flash_kernel(implementation: str) -> SimpleNamespace:
     )
 
 
+def _patch_transformers_kernelized_func_fallback():
+    """Provide the Transformers v5 kernel decorator on older installed versions."""
+    try:
+        import transformers.integrations as integrations
+    except ImportError as e:
+        logger.warning_rank0(f"Failed to patch Transformers kernelized func fallback: {e}")
+        return
+
+    if hasattr(integrations, "use_kernelized_func"):
+        return
+
+    def _identity_kernelized_func(*_args, **_kwargs):
+        return lambda decorated: decorated
+
+    integrations.use_kernelized_func = _identity_kernelized_func
+
+
 def _patch_transformers_hub_kernel_loader_for_veomni():
     """
     Patch Transformers hub-kernel loader to support VeOmni custom attention names.
@@ -353,6 +370,7 @@ def apply_veomni_attention_patch():
        names (especially FA4) are resolved locally rather than fetched from the
        Hugging Face hub.
     """
+    _patch_transformers_kernelized_func_fallback()
     _patch_transformers_hub_kernel_loader_for_veomni()
     ALL_ATTENTION_FUNCTIONS.register("veomni_flash_attention_2_with_sp", flash_attention_forward)
     ALL_ATTENTION_FUNCTIONS.register("veomni_flash_attention_3_with_sp", flash_attention_forward)

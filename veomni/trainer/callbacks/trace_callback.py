@@ -247,6 +247,9 @@ class TqdmCallback(Callback):
         self.data_loader_tqdm.close()
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
-        postfix = ", ".join(f"{k.split('/', 1)[-1]}: {v:.2f}" for k, v in self.trainer.step_train_metrics.items())
+        # Six significant digits keep small values such as a 1e-5 learning
+        # rate visible and make numerical audit runs useful, without flooding
+        # the progress bar with fixed-width decimal tails.
+        postfix = ", ".join(f"{k.split('/', 1)[-1]}: {v:.6g}" for k, v in self.trainer.step_train_metrics.items())
         self.data_loader_tqdm.set_postfix_str(postfix)
         self.data_loader_tqdm.update()

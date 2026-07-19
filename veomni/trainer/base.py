@@ -719,9 +719,12 @@ class BaseTrainer(Stateful, ABC):
         data_iterator: Any,
     ) -> Dict[str, float]:
         args = self.args
-        self.state.global_step += 1
-
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+
+        # Do not advance checkpoint/scheduler state for an exhausted iterator.
+        # A successful batch fetch is the boundary at which this optimizer
+        # step becomes real.
+        self.state.global_step += 1
 
         self.on_step_begin(micro_batches=micro_batches)
 
@@ -749,7 +752,11 @@ class BaseTrainer(Stateful, ABC):
                 total_loss_dict[k] += v.item()
 
         # Gradient clipping
-        grad_norm = veomni_clip_grad_norm(self.model, args.train.optimizer.max_grad_norm)
+        grad_norm = veomni_clip_grad_norm(
+            self.model,
+            args.train.optimizer.max_grad_norm,
+            error_if_nonfinite=True,
+        )
 
         # Optimizer and scheduler step
         self.optimizer.step()

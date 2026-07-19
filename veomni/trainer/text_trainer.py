@@ -105,9 +105,13 @@ class TextTrainer:
         data_iterator: Any,
     ) -> Dict[str, float]:
         args: VeOmniArguments = self.base.args
-        self.base.state.global_step += 1
-
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+
+        # A step exists only after a batch was obtained. Incrementing before
+        # ``next`` creates a phantom global_step when an exhausted dataloader
+        # raises StopIteration: no forward/backward/optimizer update happened,
+        # yet checkpoint and scheduler state would claim that it did.
+        self.base.state.global_step += 1
 
         self.on_step_begin(micro_batches=micro_batches)
 
@@ -134,7 +138,14 @@ class TextTrainer:
                 total_loss_dict[k] += v.item()
 
         # Gradient clipping
-        grad_norm = veomni_clip_grad_norm(self.base.model, args.train.optimizer.max_grad_norm)
+        # Fail before optimizer.step rather than silently writing NaN/Inf into
+        # the parameters and Adam moments. BF16 does not use a GradScaler, so
+        # the global gradient norm is the definitive post-backward guard.
+        grad_norm = veomni_clip_grad_norm(
+            self.base.model,
+            args.train.optimizer.max_grad_norm,
+            error_if_nonfinite=True,
+        )
 
         # Optimizer and scheduler step
         self.base.optimizer.step()

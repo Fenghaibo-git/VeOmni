@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import os
+import random
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -86,18 +88,34 @@ class CheckpointerCallback(Callback):
 
         self.trainer.lr_scheduler.load_state_dict(state["extra_state"]["lr_scheduler"])
 
-        # dataloader may only init on sp_rank_0 to save memory
-        if (
-            self.trainer.train_dataloader is not None
-            and state["extra_state"].get("train_dataloader", None) is not None
-        ):
-            self.trainer.train_dataloader.load_state_dict(state["extra_state"]["train_dataloader"])
+        # Mid-epoch resume must restore the exact sampler/iterator cursor.
+        # At a logical epoch boundary, however, the next epoch must start from
+        # a fresh iterator after ``set_epoch(next_epoch)``. Loading an exhausted
+        # (or floor-truncated) StatefulDataLoader state here leaves its
+        # ``_num_yielded`` cursor at the old epoch; merely calling ``iter`` does
+        # not clear it and can make the next epoch yield zero/one batches.
+        # Therefore, intentionally ignore the old dataloader state whenever
+        # global_step maps exactly to the next epoch boundary.
+        train_dataloader_state = state["extra_state"].get("train_dataloader", None)
+        if self.trainer.train_dataloader is not None and train_dataloader_state is not None:
+            if self.trainer.start_step == 0:
+                logger.info_rank0(
+                    "Checkpoint is at a logical epoch boundary; starting the next epoch "
+                    "with a fresh dataloader state."
+                )
+            else:
+                self.trainer.train_dataloader.load_state_dict(train_dataloader_state)
 
         self.trainer.environ_meter.load_state_dict(state["extra_state"]["environ_meter"])
         torch.set_rng_state(state["extra_state"]["torch_rng_state"])
-        if self.trainer.start_step == 0:
-            # If resume at the end of epoch, clear resume state and prefetch data
-            iter(self.trainer.train_dataloader)
+        # These keys are optional for backward compatibility with checkpoints
+        # written before complete RNG capture was introduced.
+        if state["extra_state"].get("python_rng_state") is not None:
+            random.setstate(state["extra_state"]["python_rng_state"])
+        if state["extra_state"].get("numpy_rng_state") is not None:
+            np.random.set_state(state["extra_state"]["numpy_rng_state"])
+        if state["extra_state"].get("cuda_rng_state") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(state["extra_state"]["cuda_rng_state"], device=self.trainer.device)
 
         dist.barrier()
         logger.info_rank0(f"Load distributed checkpoint from {args.train.checkpoint.load_path} successfully!")
@@ -124,6 +142,13 @@ class CheckpointerCallback(Callback):
                 "train_dataloader": train_dataloader_state,
                 "environ_meter": self.trainer.environ_meter.state_dict(),
                 "torch_rng_state": torch.get_rng_state(),
+                "python_rng_state": random.getstate(),
+                "numpy_rng_state": np.random.get_state(),
+                # Save only this rank's active device. get_rng_state_all()
+                # would initialize/capture every visible GPU in every process.
+                "cuda_rng_state": (
+                    torch.cuda.get_rng_state(device=self.trainer.device) if torch.cuda.is_available() else None
+                ),
             },
         }
 
