@@ -15,6 +15,13 @@ from veomni.models.transformers.qwen3_router.modeling_qwen3_router import (
 
 
 def _tiny_config(**router_overrides):
+    router_config = {
+        "router_hidden_size": 16,
+        "router_sink_size": 2,
+        "router_window_size": 4,
+        "router_kl_chunk_size": 4,
+    }
+    router_config.update(router_overrides)
     config = Qwen3Config(
         vocab_size=128,
         hidden_size=64,
@@ -29,11 +36,7 @@ def _tiny_config(**router_overrides):
         sliding_window=None,
         max_window_layers=2,
         tie_word_embeddings=True,
-        router_hidden_size=16,
-        router_sink_size=2,
-        router_window_size=4,
-        router_kl_chunk_size=4,
-        **router_overrides,
+        **router_config,
     )
     config.architectures = ["Qwen3RouterForCausalLM"]
     config._attn_implementation = "eager"
@@ -235,8 +238,87 @@ def test_flex_attention_qwen3_shape_has_no_unsafe_row_nan():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
-def test_router_cuda_forward_and_backward_are_finite():
+def test_local_shadow_degenerates_to_local_self_with_no_readable_past():
     torch.manual_seed(11)
+    batch_size, num_query_heads, num_kv_heads, sequence_length, head_dim = 1, 4, 2, 7, 16
+    position_ids = torch.arange(sequence_length, device="cuda").unsqueeze(0)
+    valid_token_mask = torch.ones_like(position_ids, dtype=torch.bool)
+    query = torch.randn(
+        batch_size, num_query_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_key = torch.randn(
+        batch_size, num_kv_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_value = torch.randn_like(full_key)
+    local_key = torch.randn_like(full_key)
+    local_value = torch.randn_like(full_key)
+    block_mask = create_router_past_block_mask(
+        position_ids,
+        valid_token_mask,
+        sink_size=0,
+        window_size=1,
+    )
+    past_output, past_lse = _get_compiled_flex_attention()(
+        query,
+        full_key,
+        full_value,
+        block_mask=block_mask,
+        scale=head_dim**-0.5,
+        enable_gqa=True,
+        return_lse=True,
+        kernel_options={"ROWS_GUARANTEED_SAFE": False},
+    )
+    local_key_by_query_head = repeat_kv(local_key, num_query_heads // num_kv_heads)
+    local_value_by_query_head = repeat_kv(local_value, num_query_heads // num_kv_heads)
+    self_score = (query.float() * local_key_by_query_head.float()).sum(dim=-1) * head_dim**-0.5
+
+    actual_output, actual_lse = online_softmax_merge_local_self(
+        past_output,
+        past_lse,
+        self_score,
+        local_value_by_query_head,
+        empty_past_mask=torch.ones_like(valid_token_mask),
+        valid_token_mask=valid_token_mask,
+    )
+
+    torch.testing.assert_close(actual_output, local_value_by_query_head)
+    torch.testing.assert_close(actual_lse, self_score)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
+def test_local_shadow_matches_full_when_window_covers_complete_history():
+    torch.manual_seed(12)
+    model = (
+        Qwen3RouterForCausalLM(
+            _tiny_config(
+                router_sink_size=0,
+                router_window_size=64,
+                router_return_hidden_states=True,
+            )
+        )
+        .cuda()
+        .to(torch.bfloat16)
+        .eval()
+    )
+    input_ids = torch.randint(0, model.config.vocab_size, (1, 16), device="cuda")
+    attention_mask = torch.ones_like(input_ids)
+
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+
+    assert outputs.full_hidden_states is not None
+    assert outputs.local_hidden_states is not None
+    torch.testing.assert_close(
+        outputs.local_hidden_states.float(),
+        outputs.full_hidden_states.float(),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    assert outputs.router_divergence.max().item() < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
+def test_router_cuda_forward_and_backward_are_finite():
+    torch.manual_seed(13)
     model = Qwen3RouterForCausalLM(_tiny_config()).cuda().to(torch.bfloat16).train()
     input_ids = torch.randint(0, model.config.vocab_size, (1, 16), device="cuda")
     attention_mask = torch.ones_like(input_ids)
