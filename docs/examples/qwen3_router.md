@@ -186,12 +186,13 @@ lm_head
 新增参数只位于：
 
 ```text
-router_head.input_norm.weight
+router_head.history_norm.weight
+router_head.embedding_norm.weight
 router_head.input_projection.{weight,bias}
 router_head.output_projection.{weight,bias}
 ```
 
-Qwen3-0.6B 实测总参数为 `596,576,769`，其中只有 Router 的 `526,849` 个参数可训练。加载原权重时仅上述 5 个新 tensor 是 missing keys，并由模型初始化；所有原 Qwen3 tensor 名称和 shape 均匹配。
+Qwen3-0.6B 总参数为 `596,577,281`，其中只有 Router 的 `527,361` 个参数可训练。加载原权重时仅上述 6 个新 tensor 是 missing keys，并由模型初始化；所有原 Qwen3 tensor 名称和 shape 均匹配。
 
 ## 5. 双流 modeling 的数据与结构
 
@@ -281,14 +282,24 @@ O = w_past * O_past + w_self * V_local_self
 位置 `t` 的 attention action 必须在该层 attention 执行前决定，因此 Router 不能读取已经受 action 影响的 `h_t`。当前特征为：
 
 ```text
-feature_t = concat(token_embedding_t, full_final_hidden_{t-1})
+history_t = full_final_hidden_{t-1}
+context_length_t = position_id_t + 1
+log_context_t = log(1 + context_length_t) / log(1 + max_position_embeddings)
+coverage_t = min(router_window_size, context_length_t) / context_length_t
+
+feature_t = concat(
+  history_t,
+  token_embedding_t,
+  log_context_t,
+  coverage_t,
+)
 ```
 
 在序列起点以及 packed sequence 的每次 `position_id == 0` 处，历史 hidden 被清零。Router head 为：
 
 ```text
-RMSNorm(2 * hidden_size)
-  -> Linear(2048, 256)
+RMSNorm(history) + RMSNorm(current embedding) + 2 context features
+  -> Linear(2050, 256)
   -> SiLU
   -> Linear(256, 1)
   -> router_logit_t

@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple, Union
 
@@ -1323,13 +1324,27 @@ class Qwen3RouterHead(nn.Module):
 
     def __init__(self, config: Qwen3Config):
         super().__init__()
-        input_size = 2 * config.hidden_size
-        self.input_norm = Qwen3RMSNorm(input_size, eps=config.rms_norm_eps)
+        input_size = 2 * config.hidden_size + 2
+        self.hidden_size = config.hidden_size
+        self.history_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.embedding_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.input_projection = nn.Linear(input_size, config.router_hidden_size, bias=True)
         self.output_projection = nn.Linear(config.router_hidden_size, 1, bias=True)
 
     def forward(self, router_features: torch.Tensor) -> torch.Tensor:
-        router_features = self.input_norm(router_features)
+        history, current_embedding, context_features = torch.split(
+            router_features,
+            (self.hidden_size, self.hidden_size, 2),
+            dim=-1,
+        )
+        router_features = torch.cat(
+            (
+                self.history_norm(history),
+                self.embedding_norm(current_embedding),
+                context_features,
+            ),
+            dim=-1,
+        )
         router_features = nn.functional.silu(self.input_projection(router_features))
         return self.output_projection(router_features).squeeze(-1)
 
@@ -1399,16 +1414,30 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
 
         return torch.cat(output_chunks, dim=1)
 
-    @staticmethod
     def _build_router_features(
+        self,
         input_embeddings: torch.Tensor,
         full_hidden_states: torch.Tensor,
         position_ids: torch.LongTensor,
+        valid_token_mask: torch.BoolTensor,
     ) -> torch.Tensor:
         history = torch.zeros_like(full_hidden_states)
         history[:, 1:] = full_hidden_states[:, :-1]
         history = history.masked_fill(position_ids.eq(0)[..., None], 0.0)
-        return torch.cat((input_embeddings, history), dim=-1)
+
+        context_length = position_ids.to(torch.float32).add(1.0).clamp_min_(1.0)
+        max_context_length = max(int(self.config.max_position_embeddings), 1)
+        normalized_log_context = torch.log1p(context_length) / math.log1p(max_context_length)
+        local_coverage = context_length.new_full((), float(self.config.router_window_size)).minimum(
+            context_length
+        ) / context_length
+        context_features = torch.stack((normalized_log_context, local_coverage), dim=-1)
+
+        router_features = torch.cat(
+            (history, input_embeddings, context_features.to(input_embeddings.dtype)),
+            dim=-1,
+        )
+        return router_features.masked_fill(~valid_token_mask[..., None], 0.0)
 
     def _compute_router_loss(
         self,
@@ -1477,7 +1506,12 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
         else:
             router_targets = router_divergence.gt(float(self.config.router_kl_threshold)).float()
 
-        router_features = self._build_router_features(input_embeddings, full_hidden_states, position_ids)
+        router_features = self._build_router_features(
+            input_embeddings,
+            full_hidden_states,
+            position_ids,
+            valid_token_mask,
+        )
         router_logits = self.router_head(router_features)
         if self.config.router_check_finite:
             _check_router_tensor_is_finite("router_targets", router_targets)

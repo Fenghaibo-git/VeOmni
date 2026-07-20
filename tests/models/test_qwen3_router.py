@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -60,6 +62,50 @@ def test_router_copy_preserves_qwen3_backbone_state_shapes():
     trainable_names = [name for name, parameter in router_model.named_parameters() if parameter.requires_grad]
     assert trainable_names
     assert all(name.startswith("router_head.") for name in trainable_names)
+
+
+def test_router_features_are_causal_segment_aware_and_include_context_coverage():
+    model = Qwen3RouterForCausalLM(_tiny_config(router_window_size=2))
+    input_embeddings = torch.tensor(
+        [[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]]
+    )
+    full_hidden_states = torch.tensor(
+        [[[11.0, 12.0], [13.0, 14.0], [15.0, 16.0], [17.0, 18.0], [19.0, 20.0]]]
+    )
+    position_ids = torch.tensor([[0, 1, 0, 1, 2]])
+    valid_token_mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool)
+
+    features = model._build_router_features(
+        input_embeddings,
+        full_hidden_states,
+        position_ids,
+        valid_token_mask,
+    )
+
+    history = features[..., :2]
+    current_embedding = features[..., 2:4]
+    context = features[..., 4:]
+    torch.testing.assert_close(
+        history,
+        torch.tensor([[[0.0, 0.0], [11.0, 12.0], [0.0, 0.0], [15.0, 16.0], [0.0, 0.0]]]),
+    )
+    torch.testing.assert_close(
+        current_embedding[:, :4],
+        input_embeddings[:, :4],
+    )
+    assert torch.equal(features[:, -1], torch.zeros_like(features[:, -1]))
+
+    log_denominator = math.log1p(model.config.max_position_embeddings)
+    expected_context = torch.tensor(
+        [
+            [math.log1p(1) / log_denominator, 1.0],
+            [math.log1p(2) / log_denominator, 1.0],
+            [math.log1p(1) / log_denominator, 1.0],
+            [math.log1p(2) / log_denominator, 1.0],
+            [0.0, 0.0],
+        ]
+    ).unsqueeze(0)
+    torch.testing.assert_close(context, expected_context)
 
 
 def test_online_softmax_merge_matches_dense_reference():
