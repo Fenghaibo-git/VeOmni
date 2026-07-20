@@ -449,6 +449,12 @@ def test_router_cuda_forward_and_backward_are_finite():
     assert torch.isfinite(outputs.router_prediction_rate_at_0_5)
     assert torch.isfinite(outputs.router_mean_divergence)
     assert torch.isfinite(outputs.router_effective_positive_weight)
+    assert set(outputs.training_metrics) == {
+        "router/target_rate",
+        "router/prediction_rate_at_0_5",
+        "router/mean_kl",
+        "router/positive_weight",
+    }
 
     outputs.loss.backward()
     gradients = {

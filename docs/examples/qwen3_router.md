@@ -139,6 +139,8 @@ sg docker -c "docker run --rm --gpus all \
 7. 执行 `loss.backward()`、梯度裁剪、`optimizer.step()`、scheduler step 和清梯度。
 8. 根据配置保存 checkpoint。
 
+若 modeling 返回 `training_metrics`，通用训练入口会把标量追加到进度条并写入 W&B。`qwen3_router` 当前报告 hard-label Full 比例、0.5 阈值下的预测 Full 比例、平均 Forward KL 和本步实际正类权重。
+
 新版数据兼容逻辑会从标准 `messages` 中自动把 assistant 内容标成 causal-LM target，不需要额外的 `loss_mask` 字段。对当前默认 `router_target_only: false` 而言，Router loss 覆盖所有有效 token；`labels` 仍由通用 SFT 数据链路生成，但不参与筛选。若设置 `router_target_only: true`，才只在下一 token 属于 assistant target 的位置训练 Router。
 
 ### 4.2 VeOmni 为什么加载这个 modeling
@@ -420,7 +422,7 @@ extra_state.torch_rng_state
 load_checkpoint_path: /mgData4/ckpts/<run>/checkpoints/global_step_<step>
 ```
 
-不要写字符串 `"null"`；不恢复时直接省略该字段。若开启 `save_hf_weights: true`，训练结束后还会将最后一个 DCP checkpoint 转成 `hf_ckpt/`。当前 Checkpointer 接收的是完整模型状态，即使 backbone 冻结也不等同于“只保存 526k Router 参数”；正式长训需要提前评估存储量。
+不要写字符串 `"null"`；不恢复时直接省略该字段。若开启 `save_hf_weights: true`，训练结束后还会将最后一个 DCP checkpoint 转成 `hf_ckpt/`。当前 Checkpointer 接收的是完整模型状态，即使 backbone 冻结也不等同于“只保存 527k Router 参数”；正式长训需要提前评估存储量。
 
 ## 9. 已验证结果
 

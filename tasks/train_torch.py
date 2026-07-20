@@ -282,6 +282,7 @@ def main():
                 helper.print_example(example=micro_batches[0], rank=args.train.local_rank)
 
             total_loss = 0
+            model_metrics: Dict[str, float] = {}
             synchronize()
             start_time = time.time()
             for micro_batch in micro_batches:
@@ -295,7 +296,13 @@ def main():
                     for k, v in micro_batch.items()
                 }
                 with model_fwd_context:
-                    loss: "torch.Tensor" = model(**micro_batch, use_cache=False).loss.mean() / len(micro_batches)
+                    model_outputs = model(**micro_batch, use_cache=False)
+                    loss: "torch.Tensor" = model_outputs.loss.mean() / len(micro_batches)
+
+                for name, value in (getattr(model_outputs, "training_metrics", None) or {}).items():
+                    if isinstance(value, torch.Tensor):
+                        value = value.detach().float().item()
+                    model_metrics[name] = model_metrics.get(name, 0.0) + float(value) / len(micro_batches)
 
                 with model_bwd_context:
                     loss.backward()
@@ -326,7 +333,12 @@ def main():
             lr = max(lr_scheduler.get_last_lr())
             train_metrics = environ_meter.step(delta_time, global_step=global_step)
 
-            data_loader_tqdm.set_postfix_str(f"loss: {total_loss:.2f}, grad_norm: {grad_norm:.2f}, lr: {lr:.2e}")
+            postfix = f"loss: {total_loss:.2f}, grad_norm: {grad_norm:.2f}, lr: {lr:.2e}"
+            if model_metrics:
+                postfix += ", " + ", ".join(
+                    f"{name.replace('router/', '', 1)}: {value:.3f}" for name, value in model_metrics.items()
+                )
+            data_loader_tqdm.set_postfix_str(postfix)
             data_loader_tqdm.update()
 
             if args.train.global_rank == 0:
@@ -334,6 +346,7 @@ def main():
                     train_metrics.update(
                         {"training/loss": total_loss, "training/grad_norm": grad_norm, "training/lr": lr}
                     )
+                    train_metrics.update({f"training/{name}": value for name, value in model_metrics.items()})
                     wandb.log(train_metrics, step=global_step)
 
                 if args.train.enable_profiling and global_step <= args.train.profile_end_step:

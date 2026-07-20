@@ -1045,6 +1045,7 @@ class Qwen3RouterCausalLMOutput(ModelOutput):
     router_prediction_rate_at_0_5: Optional[torch.FloatTensor] = None
     router_mean_divergence: Optional[torch.FloatTensor] = None
     router_effective_positive_weight: Optional[torch.FloatTensor] = None
+    training_metrics: Optional[dict] = None
     full_hidden_states: Optional[torch.FloatTensor] = None
     local_hidden_states: Optional[torch.FloatTensor] = None
 
@@ -1585,6 +1586,12 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
             router_prediction_rate_at_0_5=router_metrics["prediction_rate_at_0_5"],
             router_mean_divergence=router_metrics["mean_divergence"],
             router_effective_positive_weight=router_metrics["effective_positive_weight"],
+            training_metrics={
+                "router/target_rate": router_metrics["target_rate"],
+                "router/prediction_rate_at_0_5": router_metrics["prediction_rate_at_0_5"],
+                "router/mean_kl": router_metrics["mean_divergence"],
+                "router/positive_weight": router_metrics["effective_positive_weight"],
+            },
             full_hidden_states=full_hidden_states if return_hidden_states else None,
             local_hidden_states=local_hidden_states if return_hidden_states else None,
         )
