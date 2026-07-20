@@ -108,6 +108,62 @@ def test_router_features_are_causal_segment_aware_and_include_context_coverage()
     torch.testing.assert_close(context, expected_context)
 
 
+def test_router_weighted_bce_uses_hard_targets_and_global_token_mean():
+    model = Qwen3RouterForCausalLM(_tiny_config(router_auto_positive_weight=True))
+    router_logits = torch.tensor([[0.2, -0.4, 0.8, -1.0]])
+    router_targets = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    router_divergence = torch.tensor([[0.2, 0.01, 0.03, 0.04]])
+    valid_token_mask = torch.ones_like(router_targets, dtype=torch.bool)
+
+    loss, metrics = model._compute_router_loss(
+        router_logits,
+        router_targets,
+        router_divergence,
+        valid_token_mask,
+        labels=None,
+    )
+
+    expected_per_token = torch.nn.functional.binary_cross_entropy_with_logits(
+        router_logits,
+        router_targets,
+        reduction="none",
+    )
+    expected_loss = (expected_per_token * torch.tensor([[3.0, 1.0, 1.0, 1.0]])).mean()
+    torch.testing.assert_close(loss, expected_loss)
+    torch.testing.assert_close(metrics["target_rate"], torch.tensor(0.25))
+    torch.testing.assert_close(metrics["prediction_rate_at_0_5"], torch.tensor(0.5))
+    torch.testing.assert_close(metrics["mean_divergence"], router_divergence.mean())
+    torch.testing.assert_close(metrics["effective_positive_weight"], torch.tensor(3.0))
+
+
+def test_router_target_only_mask_is_shifted_to_the_deciding_position():
+    model = Qwen3RouterForCausalLM(
+        _tiny_config(
+            router_auto_positive_weight=False,
+            router_positive_weight=1.0,
+            router_target_only=True,
+        )
+    )
+    router_logits = torch.zeros(1, 4)
+    router_targets = torch.tensor([[0.0, 1.0, 0.0, 1.0]])
+    router_divergence = torch.ones_like(router_targets)
+    valid_token_mask = torch.ones_like(router_targets, dtype=torch.bool)
+    labels = torch.tensor([[-100, -100, 17, -100]])
+
+    loss, metrics = model._compute_router_loss(
+        router_logits,
+        router_targets,
+        router_divergence,
+        valid_token_mask,
+        labels,
+    )
+
+    # labels[:, 2] is predicted from position 1, so only router_logits[:, 1]
+    # participates in the loss.
+    torch.testing.assert_close(loss, torch.tensor(math.log(2.0)))
+    torch.testing.assert_close(metrics["target_rate"], torch.tensor(1.0))
+
+
 def test_online_softmax_merge_matches_dense_reference():
     generator = torch.Generator().manual_seed(7)
     batch_size, num_heads, sequence_length, past_length, head_dim = 2, 3, 5, 4, 6
@@ -372,6 +428,15 @@ def test_router_cuda_forward_and_backward_are_finite():
     labels[:, :4] = -100
 
     outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels, use_cache=False)
+    backbone_dtypes = {
+        parameter.dtype
+        for name, parameter in model.named_parameters()
+        if not name.startswith("router_head.")
+    }
+    router_dtypes = {parameter.dtype for parameter in model.router_head.parameters()}
+    assert backbone_dtypes == {torch.bfloat16}
+    assert router_dtypes == {torch.float32}
+    assert outputs.router_logits.dtype == torch.float32
     assert outputs.router_logits.shape == input_ids.shape
     assert outputs.router_targets.shape == input_ids.shape
     assert outputs.router_divergence.shape == input_ids.shape
@@ -379,6 +444,11 @@ def test_router_cuda_forward_and_backward_are_finite():
     assert torch.isfinite(outputs.router_logits).all()
     assert torch.isfinite(outputs.router_targets).all()
     assert torch.isfinite(outputs.router_divergence).all()
+    assert torch.equal(outputs.router_targets, outputs.router_targets.bool())
+    assert torch.isfinite(outputs.router_target_rate)
+    assert torch.isfinite(outputs.router_prediction_rate_at_0_5)
+    assert torch.isfinite(outputs.router_mean_divergence)
+    assert torch.isfinite(outputs.router_effective_positive_weight)
 
     outputs.loss.backward()
     gradients = {

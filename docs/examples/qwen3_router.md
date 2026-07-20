@@ -317,17 +317,29 @@ p_local = softmax(logits_local / tau_d)
 d_t = tau_d^2 * KL(stopgrad(p_full) || p_local)
 ```
 
-默认生成软标签：
+第一版默认使用最直接的 hard label：
+
+```text
+y_t = 1[d_t > delta]
+```
+
+也保留可选的 soft-label 消融：
 
 ```text
 y_t = sigmoid((d_t - delta) / tau_r)
 ```
 
-当前验证值是 `delta=0.05`、`tau_r=0.02`。阈值尚未校准，只适合工程连通性验证；正式训练前应先统计 KL 分布和正样本率。
+当前验证值是 `delta=0.05`、`tau_r=0.02`。`tau_r` 只在开启 soft label 时使用。阈值尚未校准，只适合工程连通性验证；正式训练前应先统计 KL 分布和正样本率。
 
 ### 6.3 最终 loss
 
-Router loss 是带正负样本权重的 token-wise BCE：
+Router loss 是带正负样本权重的 token-wise BCE。默认在每个 DDP global batch 上统计 hard-label 类别数量并取：
+
+```text
+positive_weight = num_local / num_full
+```
+
+然后计算：
 
 ```text
 BCE_t = binary_cross_entropy_with_logits(router_logit_t, y_t)
@@ -335,7 +347,7 @@ weight_t = y_t * positive_weight + (1-y_t) * negative_weight
 loss = router_loss_weight * sum(BCE_t * weight_t * mask_t) / sum(mask_t)
 ```
 
-两条 oracle forward、KL target 和 feature history 均没有梯度。`requires_grad=True` 只出现在 `router_head.*`，因此 `loss.backward()` 只构造和同步 Router 梯度。
+变长 DDP batch 使用全局有效 token 数归一化，不会让每个 rank 的不同序列长度获得相同权重。两条 oracle forward、KL target 和 feature history 均没有梯度。`requires_grad=True` 只出现在 `router_head.*`，因此 `loss.backward()` 只构造和同步 Router 梯度。Backbone 保持 BF16；Router 的输入、参数、logit 和 BCE 均强制为 FP32。
 
 这不是标准 SFT 的 vocabulary cross entropy。如果要同时训练 backbone，需要单独设计联合 loss、解冻策略和内存方案，不能只把当前冻结开关去掉。
 
@@ -350,7 +362,8 @@ loss = router_loss_weight * sum(BCE_t * weight_t * mask_t) / sum(mask_t)
 | `router_distill_temperature` | 1.0 | Full/Local KL 温度 |
 | `router_kl_threshold` | 0.05 | Full 必要性的临时阈值 |
 | `router_target_temperature` | 0.02 | 软标签 sigmoid 温度 |
-| `router_use_soft_targets` | true | 使用软标签；false 时使用硬阈值 |
+| `router_use_soft_targets` | false | false=hard label；true=soft-label 消融 |
+| `router_auto_positive_weight` | true | 按 DDP global batch 自动计算正类权重 |
 | `router_target_only` | false | false=所有有效 token；true=仅 SFT target |
 | `router_check_finite` | true | 每层检查 NaN/Inf；正式长训可关闭以减少同步 |
 | `use_cache` | false | oracle 训练不支持生成式 KV cache |

@@ -888,7 +888,8 @@ _ROUTER_CONFIG_DEFAULTS = {
     "router_distill_temperature": 1.0,
     "router_kl_threshold": 0.05,
     "router_target_temperature": 0.02,
-    "router_use_soft_targets": True,
+    "router_use_soft_targets": False,
+    "router_auto_positive_weight": True,
     "router_positive_weight": 1.0,
     "router_negative_weight": 1.0,
     "router_loss_weight": 1.0,
@@ -1040,6 +1041,10 @@ class Qwen3RouterCausalLMOutput(ModelOutput):
     router_logits: Optional[torch.FloatTensor] = None
     router_targets: Optional[torch.FloatTensor] = None
     router_divergence: Optional[torch.FloatTensor] = None
+    router_target_rate: Optional[torch.FloatTensor] = None
+    router_prediction_rate_at_0_5: Optional[torch.FloatTensor] = None
+    router_mean_divergence: Optional[torch.FloatTensor] = None
+    router_effective_positive_weight: Optional[torch.FloatTensor] = None
     full_hidden_states: Optional[torch.FloatTensor] = None
     local_hidden_states: Optional[torch.FloatTensor] = None
 
@@ -1332,6 +1337,7 @@ class Qwen3RouterHead(nn.Module):
         self.output_projection = nn.Linear(config.router_hidden_size, 1, bias=True)
 
     def forward(self, router_features: torch.Tensor) -> torch.Tensor:
+        router_features = router_features.float()
         history, current_embedding, context_features = torch.split(
             router_features,
             (self.hidden_size, self.hidden_size, 2),
@@ -1362,11 +1368,18 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.router_head = Qwen3RouterHead(config)
         self.post_init()
+        self.router_head.float()
 
         # The Full and Local branches are label-generating oracles. Keeping only
         # the router head trainable also prevents accidental SFT of the parent.
         self.requires_grad_(False)
         self.router_head.requires_grad_(True)
+
+    def _apply(self, fn, recurse=True):
+        module = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "router_head"):
+            self.router_head.float()
+        return module
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -1443,9 +1456,10 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
         self,
         router_logits: torch.Tensor,
         router_targets: torch.Tensor,
+        router_divergence: torch.Tensor,
         valid_token_mask: torch.BoolTensor,
         labels: Optional[torch.LongTensor],
-    ) -> torch.FloatTensor:
+    ) -> Tuple[torch.FloatTensor, dict]:
         loss_mask = valid_token_mask
         if self.config.router_target_only:
             if labels is None:
@@ -1454,16 +1468,49 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
             prediction_target_mask[:, :-1] = labels[:, 1:].ne(-100)
             loss_mask = loss_mask & prediction_target_mask
 
+        loss_mask_fp32 = loss_mask.float()
+        local_statistics = torch.stack(
+            (
+                loss_mask_fp32.sum(),
+                (router_targets.float() * loss_mask_fp32).sum(),
+                (router_targets.ge(0.5) & loss_mask).float().sum(),
+                (router_logits.ge(0.0) & loss_mask).float().sum(),
+                (router_divergence.float() * loss_mask_fp32).sum(),
+            )
+        ).detach()
+        global_statistics = local_statistics.clone()
+        world_size = 1
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(global_statistics, op=torch.distributed.ReduceOp.SUM)
+            world_size = torch.distributed.get_world_size()
+
+        global_token_count = global_statistics[0].clamp_min(1.0)
+        global_positive_count = global_statistics[2]
+        global_negative_count = global_statistics[0] - global_positive_count
+        positive_weight = router_logits.new_tensor(float(self.config.router_positive_weight), dtype=torch.float32)
+        if self.config.router_auto_positive_weight:
+            has_both_classes = bool((global_positive_count > 0) & (global_negative_count > 0))
+            if has_both_classes:
+                positive_weight = global_negative_count / global_positive_count
+
         per_token_loss = nn.functional.binary_cross_entropy_with_logits(
             router_logits.float(), router_targets.float(), reduction="none"
         )
         sample_weight = (
-            router_targets * float(self.config.router_positive_weight)
+            router_targets * positive_weight
             + (1.0 - router_targets) * float(self.config.router_negative_weight)
         )
-        loss_mask_fp32 = loss_mask.float()
-        normalizer = loss_mask_fp32.sum().clamp_min(1.0)
-        return (per_token_loss * sample_weight * loss_mask_fp32).sum() / normalizer
+        # DDP averages gradients across ranks. Multiplying every local numerator
+        # by world_size/global_token_count yields the exact global token mean.
+        normalizing_scale = float(world_size) / global_token_count
+        loss = (per_token_loss * sample_weight * loss_mask_fp32).sum() * normalizing_scale
+        metrics = {
+            "target_rate": global_statistics[1] / global_token_count,
+            "prediction_rate_at_0_5": global_statistics[3] / global_token_count,
+            "mean_divergence": global_statistics[4] / global_token_count,
+            "effective_positive_weight": positive_weight.detach(),
+        }
+        return loss, metrics
 
     def forward(
         self,
@@ -1516,7 +1563,13 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
         if self.config.router_check_finite:
             _check_router_tensor_is_finite("router_targets", router_targets)
             _check_router_tensor_is_finite("router_logits", router_logits)
-        router_loss = self._compute_router_loss(router_logits, router_targets, valid_token_mask, labels)
+        router_loss, router_metrics = self._compute_router_loss(
+            router_logits,
+            router_targets,
+            router_divergence,
+            valid_token_mask,
+            labels,
+        )
         loss = router_loss * float(self.config.router_loss_weight)
 
         if return_dict is False:
@@ -1528,6 +1581,10 @@ class Qwen3RouterForCausalLM(Qwen3RouterPreTrainedModel):
             router_logits=router_logits,
             router_targets=router_targets,
             router_divergence=router_divergence,
+            router_target_rate=router_metrics["target_rate"],
+            router_prediction_rate_at_0_5=router_metrics["prediction_rate_at_0_5"],
+            router_mean_divergence=router_metrics["mean_divergence"],
+            router_effective_positive_weight=router_metrics["effective_positive_weight"],
             full_hidden_states=full_hidden_states if return_hidden_states else None,
             local_hidden_states=local_hidden_states if return_hidden_states else None,
         )
