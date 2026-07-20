@@ -139,7 +139,7 @@ sg docker -c "docker run --rm --gpus all \
 7. 执行 `loss.backward()`、梯度裁剪、`optimizer.step()`、scheduler step 和清梯度。
 8. 根据配置保存 checkpoint。
 
-若 modeling 返回 `training_metrics`，通用训练入口会把标量追加到进度条并写入 W&B。`qwen3_router` 当前报告 hard-label Full 比例、0.5 阈值下的预测 Full 比例、平均 Forward KL 和本步实际正类权重。
+若 modeling 返回 `training_metrics`，通用训练入口会把标量追加到进度条和 `train_metrics.jsonl`，启用 W&B 时也会同步上报。`qwen3_router` 当前报告 hard-label Full 比例、0.5 阈值下的预测 Full 比例、平均 Forward KL 和本步实际正类权重。
 
 新版数据兼容逻辑会从标准 `messages` 中自动把 assistant 内容标成 causal-LM target，不需要额外的 `loss_mask` 字段。对当前默认 `router_target_only: false` 而言，Router loss 覆盖所有有效 token；`labels` 仍由通用 SFT 数据链路生成，但不参与筛选。若设置 `router_target_only: true`，才只在下一 token 属于 assistant target 的位置训练 Router。
 
@@ -423,18 +423,33 @@ extra_state.torch_rng_state
 load_checkpoint_path: /mgData4/ckpts/<run>/checkpoints/global_step_<step>
 ```
 
+本次 step-11 恢复验证直接在启动命令末尾覆盖参数：
+
+```bash
+--train.output_dir /mgData4/ckpts/veomni_qwen3_router_0_6b_bootstrap_resume_step11 \
+--train.max_steps 11 \
+--train.load_checkpoint_path \
+  /mgData4/ckpts/veomni_qwen3_router_0_6b_bootstrap_10step/checkpoints/global_step_10 \
+--train.save_steps 0
+```
+
 不要写字符串 `"null"`；不恢复时直接省略该字段。若开启 `save_hf_weights: true`，训练结束后还会将最后一个 DCP checkpoint 转成 `hf_ckpt/`。当前 Checkpointer 接收的是完整模型状态，即使 backbone 冻结也不等同于“只保存 527k Router 参数”；正式长训需要提前评估存储量。
 
 ## 9. 已验证结果
 
-Qwen3-0.6B、8×A100、10 step 的实际结果：
+Qwen3-0.6B、8×A100、hard-WBCE 10 step 的最终实际结果：
 
 ```text
-loss:      0.70, 0.69, 0.68, 0.67, 0.65, 0.65, 0.64, 0.64, 0.60, 0.62
-grad_norm: 1.16, 1.15, 1.35, 1.00, 1.10, 1.03, 0.67, 0.60, 1.00, 0.55
+loss:        0.97, 0.96, 0.84, 0.91, 0.99, 1.05, 0.89, 0.97, 1.05, 0.95
+grad_norm:   0.43, 0.41, 0.39, 0.55, 0.45, 0.49, 0.34, 0.33, 0.77, 0.49
+target_rate: 0.300, 0.298, 0.387, 0.339, 0.275, 0.247, 0.347, 0.281, 0.232, 0.283
+mean_kl:     0.407, 0.277, 0.513, 0.341, 0.444, 0.381, 0.366, 0.326, 0.302, 0.361
+pos_weight:  2.331, 2.356, 1.586, 1.954, 2.635, 3.057, 1.885, 2.553, 3.311, 2.534
 peak VRAM: 1.69 GiB / rank
 exit code: 0
 ```
+
+`global_step_10` 包含 266 个文件、1,510,330,382 bytes。随后真实加载该 DCP 并完成 step 11：`loss=0.96`、`grad_norm=0.31`、`target_rate=0.277`、`mean_kl=0.361`，进程退出码为 0。
 
 模型测试覆盖：
 
@@ -442,8 +457,12 @@ exit code: 0
 - 只有 `router_head.*` 可训练；
 - FP32 online merge 与 dense 参考一致；
 - sink/window、padding、packed reset 和 GQA 与 dense 参考一致；
+- 无可读历史时严格退化成 Local self；
+- window 覆盖全部历史时整模型 Local/Full 对齐；
 - PyTorch 2.7.1 的真实 T=116 NaN 回归；
-- tiny model forward/backward 的 loss、logits、target、KL 和梯度均有限。
+- Router 输入的因果 shift、segment reset、context 和 coverage 特征；
+- hard target、自动正类权重、target-only shift 和 token-global loss 归一化；
+- tiny model forward/backward 的 loss、logits、target、KL 和 FP32 Router 梯度均有限。
 
 ## 10. 当前边界
 

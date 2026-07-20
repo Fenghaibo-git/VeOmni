@@ -59,6 +59,13 @@ def main():
     if args.train.global_rank == 0:
         save_args(args, args.train.output_dir)
 
+    train_metrics_path = None
+    if args.train.global_rank == 0 and not args.train.output_dir.startswith("hdfs://"):
+        train_metrics_path = os.path.join(args.train.output_dir, "train_metrics.jsonl")
+        metrics_file_mode = "a" if args.train.load_checkpoint_path and os.path.exists(train_metrics_path) else "w"
+        with open(train_metrics_path, metrics_file_mode, encoding="utf-8"):
+            pass
+
     Checkpointer = build_checkpointer(dist_backend=args.train.data_parallel_mode, ckpt_manager=args.train.ckpt_manager)
 
     init_parallel_state(
@@ -342,6 +349,17 @@ def main():
             data_loader_tqdm.update()
 
             if args.train.global_rank == 0:
+                if train_metrics_path is not None:
+                    metric_record = {
+                        "global_step": global_step,
+                        "loss": float(total_loss),
+                        "grad_norm": float(grad_norm),
+                        "learning_rate": float(lr),
+                        **model_metrics,
+                    }
+                    with open(train_metrics_path, "a", encoding="utf-8") as metrics_file:
+                        metrics_file.write(json.dumps(metric_record, sort_keys=True) + "\n")
+
                 if args.train.use_wandb:
                     train_metrics.update(
                         {"training/loss": total_loss, "training/grad_norm": grad_norm, "training/lr": lr}
