@@ -372,23 +372,24 @@ loss = router_loss_weight * sum(BCE_t * weight_t * mask_t) / sum(mask_t)
 
 ## 8. checkpoint 如何保存与恢复
 
-当前 10-step smoke 配置是：
+当前 10-step smoke 配置在最后一步保存一次原生 DCP：
 
 ```yaml
-save_steps: 0
+save_steps: 10
 save_epochs: 0
 save_hf_weights: false
 ```
 
-因此它只写：
+因此它会写：
 
 ```text
 /mgData4/ckpts/veomni_qwen3_router_0_6b_bootstrap_10step/
   veomni_cli.yaml
   model_assets/
+  checkpoints/global_step_10/
 ```
 
-不会产生 `checkpoints/global_step_*`。这是有意避免为 10-step 连通性测试落一份大 checkpoint。
+该 checkpoint 同时验证模型、优化器、scheduler、DataLoader、环境计量器和 RNG 状态能通过 VeOmni 原生 DCP 保存与恢复。它是 `/mgData4/ckpts` 下的运行产物，不进入 Git。
 
 正式训练可改为：
 

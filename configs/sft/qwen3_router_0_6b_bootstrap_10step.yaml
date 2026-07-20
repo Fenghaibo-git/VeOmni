@@ -48,7 +48,9 @@ train:
   init_device: cuda
   empty_cache_steps: 500
   ckpt_manager: dcp
-  save_steps: 0
+  # Persist the final step through VeOmni's native DCP path so this smoke run
+  # also validates checkpoint save and resume.
+  save_steps: 10
   save_epochs: 0
   save_hf_weights: false
   use_wandb: false
