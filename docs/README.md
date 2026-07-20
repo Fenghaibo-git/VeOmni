@@ -1,5 +1,9 @@
 # VeOmni documents
 
+## Model guides
+
+- [Qwen3 Router: Docker, modeling, loss, and checkpoints](examples/qwen3_router.md)
+
 ## Build the docs
 
 ```bash

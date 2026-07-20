@@ -1,0 +1,262 @@
+import pytest
+import torch
+
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+from veomni.models.transformers.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+from veomni.models.transformers.qwen3_router.modeling_qwen3_router import (
+    Qwen3RouterForCausalLM,
+    _get_compiled_flex_attention,
+    _router_has_past,
+    create_router_past_block_mask,
+    online_softmax_merge_local_self,
+    repeat_kv,
+)
+
+
+def _tiny_config(**router_overrides):
+    config = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=64,
+        attention_dropout=0.0,
+        use_sliding_window=False,
+        sliding_window=None,
+        max_window_layers=2,
+        tie_word_embeddings=True,
+        router_hidden_size=16,
+        router_sink_size=2,
+        router_window_size=4,
+        router_kl_chunk_size=4,
+        **router_overrides,
+    )
+    config.architectures = ["Qwen3RouterForCausalLM"]
+    config._attn_implementation = "eager"
+    return config
+
+
+def test_router_copy_preserves_qwen3_backbone_state_shapes():
+    base_config = _tiny_config()
+    base_config.architectures = ["Qwen3ForCausalLM"]
+    base_model = Qwen3ForCausalLM(base_config)
+    router_model = Qwen3RouterForCausalLM(_tiny_config())
+
+    base_shapes = {name: tuple(tensor.shape) for name, tensor in base_model.state_dict().items()}
+    router_shapes = {name: tuple(tensor.shape) for name, tensor in router_model.state_dict().items()}
+
+    assert {name: shape for name, shape in base_shapes.items() if router_shapes.get(name) != shape} == {}
+    extra_keys = set(router_shapes).difference(base_shapes)
+    assert extra_keys
+    assert all(name.startswith("router_head.") for name in extra_keys)
+
+    trainable_names = [name for name, parameter in router_model.named_parameters() if parameter.requires_grad]
+    assert trainable_names
+    assert all(name.startswith("router_head.") for name in trainable_names)
+
+
+def test_online_softmax_merge_matches_dense_reference():
+    generator = torch.Generator().manual_seed(7)
+    batch_size, num_heads, sequence_length, past_length, head_dim = 2, 3, 5, 4, 6
+    past_scores = torch.randn(
+        batch_size, num_heads, sequence_length, past_length, generator=generator, dtype=torch.float64
+    )
+    past_values = torch.randn(
+        batch_size, num_heads, sequence_length, past_length, head_dim, generator=generator, dtype=torch.float64
+    )
+    self_score = torch.randn(batch_size, num_heads, sequence_length, generator=generator, dtype=torch.float64)
+    self_value = torch.randn(
+        batch_size, num_heads, sequence_length, head_dim, generator=generator, dtype=torch.float64
+    )
+    empty_past_mask = torch.zeros(batch_size, sequence_length, dtype=torch.bool)
+    empty_past_mask[:, 0] = True
+    valid_token_mask = torch.ones(batch_size, sequence_length, dtype=torch.bool)
+    valid_token_mask[1, -1] = False
+
+    past_lse = torch.logsumexp(past_scores, dim=-1)
+    past_output = (
+        torch.softmax(past_scores, dim=-1)[..., None] * past_values
+    ).sum(dim=-2)
+    merged_output, merged_lse = online_softmax_merge_local_self(
+        past_output,
+        past_lse,
+        self_score,
+        self_value,
+        empty_past_mask,
+        valid_token_mask,
+    )
+
+    reference_past_scores = past_scores.masked_fill(empty_past_mask[:, None, :, None], float("-inf"))
+    reference_scores = torch.cat((reference_past_scores, self_score[..., None]), dim=-1)
+    reference_values = torch.cat((past_values, self_value[..., None, :]), dim=-2)
+    reference_output = (
+        torch.softmax(reference_scores, dim=-1)[..., None] * reference_values
+    ).sum(dim=-2)
+    reference_output = reference_output.masked_fill(~valid_token_mask[:, None, :, None], 0.0)
+    reference_lse = torch.logsumexp(reference_scores, dim=-1)
+
+    torch.testing.assert_close(merged_output, reference_output, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(merged_lse, reference_lse.float(), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
+def test_flex_past_mask_and_gqa_merge_match_dense_reference():
+    torch.manual_seed(9)
+    batch_size, num_query_heads, num_kv_heads, sequence_length, head_dim = 2, 4, 2, 9, 16
+    sink_size, window_size = 2, 4
+    position_ids = torch.tensor(
+        [
+            list(range(sequence_length)),
+            [0, 1, 2, 0, 1, 2, 0, 0, 0],
+        ],
+        device="cuda",
+    )
+    valid_token_mask = torch.tensor(
+        [
+            [1] * sequence_length,
+            [1, 1, 1, 1, 1, 1, 0, 0, 0],
+        ],
+        dtype=torch.bool,
+        device="cuda",
+    )
+    query = torch.randn(
+        batch_size, num_query_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_key = torch.randn(
+        batch_size, num_kv_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_value = torch.randn_like(full_key)
+    local_key = torch.randn_like(full_key)
+    local_value = torch.randn_like(full_key)
+    scale = head_dim**-0.5
+
+    block_mask = create_router_past_block_mask(
+        position_ids, valid_token_mask, sink_size=sink_size, window_size=window_size
+    )
+    past_output, past_lse = _get_compiled_flex_attention()(
+        query,
+        full_key,
+        full_value,
+        block_mask=block_mask,
+        scale=scale,
+        enable_gqa=True,
+        return_lse=True,
+        kernel_options={"ROWS_GUARANTEED_SAFE": False},
+    )
+    local_key_by_query_head = repeat_kv(local_key, num_query_heads // num_kv_heads)
+    local_value_by_query_head = repeat_kv(local_value, num_query_heads // num_kv_heads)
+    self_score = (query.float() * local_key_by_query_head.float()).sum(dim=-1) * scale
+    has_past = _router_has_past(position_ids, valid_token_mask, sink_size, window_size)
+    actual_output, actual_lse = online_softmax_merge_local_self(
+        past_output,
+        past_lse,
+        self_score,
+        local_value_by_query_head,
+        empty_past_mask=~has_past,
+        valid_token_mask=valid_token_mask,
+    )
+
+    full_key_by_query_head = repeat_kv(full_key, num_query_heads // num_kv_heads)
+    full_value_by_query_head = repeat_kv(full_value, num_query_heads // num_kv_heads)
+    dense_past_scores = torch.einsum(
+        "bhqd,bhkd->bhqk", query.float(), full_key_by_query_head.float()
+    ) * scale
+    q_position = position_ids[:, :, None]
+    kv_position = position_ids[:, None, :]
+    segment_ids = position_ids.eq(0).to(torch.int64).cumsum(dim=-1)
+    same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
+    dense_allowed = (
+        valid_token_mask[:, :, None]
+        & valid_token_mask[:, None, :]
+        & same_segment
+        & (kv_position < q_position)
+        & ((kv_position < sink_size) | (kv_position >= q_position - window_size + 1))
+    )
+    dense_past_scores = dense_past_scores.masked_fill(~dense_allowed[:, None], float("-inf"))
+    dense_scores = torch.cat((dense_past_scores, self_score[..., None]), dim=-1)
+    dense_values = torch.cat(
+        (
+            full_value_by_query_head[:, :, None].expand(-1, -1, sequence_length, -1, -1).float(),
+            local_value_by_query_head[:, :, :, None, :].float(),
+        ),
+        dim=-2,
+    )
+    expected_output = (
+        torch.softmax(dense_scores, dim=-1)[..., None] * dense_values
+    ).sum(dim=-2)
+    expected_output = expected_output.masked_fill(~valid_token_mask[:, None, :, None], 0.0)
+    expected_lse = torch.logsumexp(dense_scores, dim=-1)
+
+    valid_heads = valid_token_mask[:, None, :].expand(-1, num_query_heads, -1)
+    torch.testing.assert_close(actual_output.float(), expected_output, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(actual_lse[valid_heads], expected_lse[valid_heads], rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
+def test_flex_attention_qwen3_shape_has_no_unsafe_row_nan():
+    """Regress the Torch 2.7.1 T=116/GQA failure seen with the unsafe-row hint."""
+    torch.manual_seed(10)
+    batch_size, num_query_heads, num_kv_heads, sequence_length, head_dim = 1, 16, 8, 116, 128
+    position_ids = torch.arange(sequence_length, device="cuda").unsqueeze(0)
+    valid_token_mask = torch.ones_like(position_ids, dtype=torch.bool)
+    query = torch.randn(
+        batch_size, num_query_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_key = torch.randn(
+        batch_size, num_kv_heads, sequence_length, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    full_value = torch.randn_like(full_key)
+    block_mask = create_router_past_block_mask(
+        position_ids,
+        valid_token_mask,
+        sink_size=4,
+        window_size=128,
+    )
+
+    past_output, past_lse = _get_compiled_flex_attention()(
+        query,
+        full_key,
+        full_value,
+        block_mask=block_mask,
+        scale=head_dim**-0.5,
+        enable_gqa=True,
+        return_lse=True,
+        # Torch 2.7.1 can return NaNs for this exact shape when this hint is True,
+        # even though the block mask supplies a safe dummy diagonal.
+        kernel_options={"ROWS_GUARANTEED_SAFE": False},
+    )
+
+    assert torch.isfinite(past_output).all()
+    assert torch.isfinite(past_lse).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention forward requires CUDA")
+def test_router_cuda_forward_and_backward_are_finite():
+    torch.manual_seed(11)
+    model = Qwen3RouterForCausalLM(_tiny_config()).cuda().to(torch.bfloat16).train()
+    input_ids = torch.randint(0, model.config.vocab_size, (1, 16), device="cuda")
+    attention_mask = torch.ones_like(input_ids)
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels, use_cache=False)
+    assert outputs.router_logits.shape == input_ids.shape
+    assert outputs.router_targets.shape == input_ids.shape
+    assert outputs.router_divergence.shape == input_ids.shape
+    assert torch.isfinite(outputs.loss)
+    assert torch.isfinite(outputs.router_logits).all()
+    assert torch.isfinite(outputs.router_targets).all()
+    assert torch.isfinite(outputs.router_divergence).all()
+
+    outputs.loss.backward()
+    gradients = {
+        name: parameter.grad
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+    }
+    assert gradients
+    assert all(gradient is not None and torch.isfinite(gradient).all() for gradient in gradients.values())

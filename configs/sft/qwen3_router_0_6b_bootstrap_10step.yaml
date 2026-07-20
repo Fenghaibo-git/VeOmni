@@ -1,0 +1,55 @@
+model:
+  # The derived config selects Qwen3RouterForCausalLM while the original
+  # Qwen3-0.6B directory remains the only source of pretrained weights.
+  config_path: /workspace/VeOmni/configs/model_configs/qwen3_router/Qwen3Router-0.6B
+  model_path: /mgData4/models/Qwen3-0.6B
+  tokenizer_path: /mgData4/models/Qwen3-0.6B
+  # Full oracle attention uses the proven A100 FA2 stack. The Local shadow
+  # calls PyTorch 2.7.1 FlexAttention directly inside qwen3_router.
+  attn_implementation: flash_attention_2
+  force_use_huggingface: false
+
+data:
+  train_path: /mgData4/datasets/processed/Dolci-Instruct-SFT-veomni-smoke/data
+  data_type: conversation
+  datasets_type: mapping
+  dataloader_type: native
+  chat_template: chatml
+  text_keys: messages
+  max_seq_len: 2048
+  num_workers: 2
+  drop_last: true
+  pin_memory: true
+
+train:
+  output_dir: /mgData4/ckpts/veomni_qwen3_router_0_6b_bootstrap_10step
+  data_parallel_mode: ddp
+  ulysses_parallel_size: 1
+  global_batch_size: 8
+  micro_batch_size: 1
+  num_train_epochs: 1
+  max_steps: 10
+  rmpad: false
+  rmpad_with_pos_ids: false
+  dyn_bsz: false
+  optimizer: adamw
+  lr: 1.0e-4
+  lr_warmup_ratio: 0.0
+  lr_decay_style: constant
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  enable_mixed_precision: false
+  # The two oracle streams are frozen and execute under no_grad, so activation
+  # checkpointing would add overhead and is intentionally disabled.
+  enable_gradient_checkpointing: false
+  enable_full_shard: false
+  enable_fsdp_offload: false
+  enable_activation_offload: false
+  init_device: cuda
+  empty_cache_steps: 500
+  ckpt_manager: dcp
+  save_steps: 0
+  save_epochs: 0
+  save_hf_weights: false
+  use_wandb: false
+  seed: 42
