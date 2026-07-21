@@ -198,6 +198,8 @@ Qwen3-0.6B 总参数为 `596,577,281`，其中只有 Router 的 `527,361` 个参
 
 ## 5. 双流 modeling 的数据与结构
 
+Attention 的逐公式推导、safe dummy 处理以及 commit `de22fa0c` 的两个边界测试，见 [Qwen3 Router Attention 语义与边界验证](qwen3_router_attention_semantics.md)。
+
 ### 5.1 两条流的定义
 
 初始时两条流完全相同：

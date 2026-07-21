@@ -3,6 +3,7 @@
 ## Model guides
 
 - [Qwen3 Router: Docker, modeling, loss, and checkpoints](examples/qwen3_router.md)
+- [Qwen3 Router attention semantics and `de22fa0c` boundary tests](examples/qwen3_router_attention_semantics.md)
 
 ## Build the docs
 
